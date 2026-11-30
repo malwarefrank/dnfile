@@ -24,6 +24,9 @@ from .utils import read_compressed_int
 
 logger = logging.getLogger(__name__)
 
+# maximum number of tables streams to parse
+MAX_TABLES_STREAMS = 4
+
 
 class GenericStream(base.ClrStream):
     """

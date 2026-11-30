@@ -59,14 +59,31 @@ class ClrStream(abc.ABC):
         self,
         metadata_rva: int,
         stream_struct: StreamStruct,
-        stream_data: bytes,
+        stream_data: Union[bytes, memoryview],
     ):
         self.struct: StreamStruct = stream_struct
         self.rva: int = metadata_rva + stream_struct.Offset
         self.file_offset: Optional[int] = None
-        self.__data__: bytes = stream_data
+        self._stream_data: Union[bytes, memoryview] = stream_data
         self._stream_table_entry_size = stream_struct.sizeof()
         self._data_size = len(stream_data)
+
+    @property
+    def __data__(self) -> bytes:
+        data = self._stream_data
+        if not isinstance(data, bytes):
+            data = bytes(data)
+            self._stream_data = data
+        return data
+
+    @__data__.setter
+    def __data__(self, value: bytes):
+        self._stream_data = value
+
+    def __getstate__(self):
+        state = self.__dict__.copy()
+        state["_stream_data"] = self.__data__
+        return state
 
     def parse(self, streams: List, lazy_load: bool = False):
         """

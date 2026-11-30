@@ -69,16 +69,19 @@ def metadata(streams: List[Tuple[bytes, bytes]], extra_headers: Optional[List[Tu
     hdr_len = sum(8 + _align(len(n) + 1, 4) for n, _ in streams)
     hdr_len += sum(8 + _align(len(n) + 1, 4) for n, _, _ in extra_headers)
     n_streams = len(streams) + len(extra_headers)
-    md = b"BSJB" + struct.pack("<HHII", 1, 1, 0, len(version)) + version + struct.pack("<HH", 0, n_streams)
+    parts = [b"BSJB" + struct.pack("<HHII", 1, 1, 0, len(version)) + version + struct.pack("<HH", 0, n_streams)]
     off = head_len + hdr_len
-    body = b""
+    body = []
+    body_len = 0
     for name, data in streams:
-        md += struct.pack("<II", off + len(body), len(data)) + name + b"\0" * (_align(len(name) + 1, 4) - len(name))
-        body += data + b"\0" * (-len(data) % 4)
+        parts.append(struct.pack("<II", off + body_len, len(data)) + name + b"\0" * (_align(len(name) + 1, 4) - len(name)))
+        body.append(data + b"\0" * (-len(data) % 4))
+        body_len += len(body[-1])
     for name, h_off, h_size in extra_headers:
-        md += struct.pack("<II", h_off, h_size) + name + b"\0" * (_align(len(name) + 1, 4) - len(name))
+        parts.append(struct.pack("<II", h_off, h_size) + name + b"\0" * (_align(len(name) + 1, 4) - len(name)))
+    md = b"".join(parts)
     assert len(md) == head_len + hdr_len
-    return md + body + tail
+    return md + b"".join(body) + tail
 
 
 def pe32(md: bytes, resources: bytes = b"", va: int = 0x2000, md_size: Optional[int] = None,
@@ -159,6 +162,17 @@ def stream_headers(n: int, region: int, inside: bool = True) -> bytes:
     return pe32(md, md_size=len(md), trailer=b"\0" * region)
 
 
+def stream_headers_distinct(n: int, region: int) -> bytes:
+    """
+    A valid assembly plus `n` stream headers named "#Z" that point behind
+    MetaDataSize, each with a different size, so that no two share a copy.
+    """
+    t = tables_stream({MODULE: 1}, MODULE_ROW)
+    extra = [(b"#Z", 0, region - i) for i in range(n)]
+    md = metadata([(b"#~", t), (b"#Strings", STRINGS)], extra)
+    return pe32(md, md_size=len(md), trailer=b"\0" * region)
+
+
 def alternating_lists(n: int, alternate: bool = True) -> bytes:
     """
     Module, `n` TypeDef and `n` MethodDef rows.  With `alternate`, the
@@ -182,6 +196,22 @@ def duplicate_tables_stream(bad_rows: int = 0x7FFFFFF) -> bytes:
     bad = tables_stream({MODULE: 1, METHODDEF: bad_rows}, MODULE_ROW)
     good = tables_stream({MODULE: 1}, MODULE_ROW)
     return pe32(metadata([(b"#~", bad), (b"#Strings", STRINGS), (b"#~", good)]))
+
+
+def repeat_tables_stream(streams: List[Tuple[bytes, bytes]], n: int) -> bytes:
+    """
+    metadata() of `streams`, whose first stream is "#~", with `n` "#~"
+    headers in total that all cover the data of that stream.
+    """
+    # the stream data follows the root (32 bytes) and the headers
+    offset = 32 + sum(8 + _align(len(name) + 1, 4) for name, _ in streams) + 12 * (n - 1)
+    return metadata(streams, [(b"#~", offset, len(streams[0][1]))] * (n - 1))
+
+
+def tables_stream_headers(n: int, rows: int) -> bytes:
+    """`n` "#~" headers that all cover one stream of a Module row and `rows` StandAloneSig rows."""
+    t = tables_stream({MODULE: 1, STANDALONESIG: rows}, MODULE_ROW + b"\0" * (2 * rows))
+    return pe32(repeat_tables_stream([(b"#~", t), (b"#Strings", STRINGS), (b"#Blob", b"\0" * 4)], n))
 
 
 def _field_rows(k: int, blob_index: int, wide_blob: bool) -> bytes:
@@ -324,3 +354,11 @@ def damaged_stream_header(region: int) -> bytes:
     second_header = 16 + 12 + 4 + 12
     md[second_header:second_header + 20] = b"\xff" * 20
     return pe32(bytes(md))
+
+
+def minimal_many_streams() -> bytes:
+    """minimal() with NumberOfStreams set to 0xFFFF; only two headers exist."""
+    data = bytearray(minimal())
+    root = data.find(b"BSJB")
+    struct.pack_into("<H", data, root + 16 + 12 + 2, 0xFFFF)
+    return bytes(data)

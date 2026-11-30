@@ -20,7 +20,7 @@ import copy as _copymod
 import codecs
 import struct as _struct
 import logging
-from typing import Dict, List, Optional
+from typing import Set, Dict, List, Tuple, Union, Optional
 
 from pefile import PE as _PE
 from pefile import DIRECTORY_ENTRY, MAX_SYMBOL_EXPORT_COUNT, Dump, Structure, DataContainer, PEFormatError
@@ -33,10 +33,21 @@ CLR_METADATA_SIGNATURE = 0x424A5342
 
 def _recover_stream_entry_rva(pe: "dnPE", candidate_rva: int, metadata_end_rva: int):
     known_names = (b"#~", b"#-", b"#Strings", b"#US", b"#GUID", b"#Blob")
+    probe_size = max(len(n) for n in known_names) + 1
 
     probe_rva = candidate_rva
     while probe_rva + 8 < metadata_end_rva:
-        name = pe.get_string_at_rva(probe_rva + 8)
+        # only read enough bytes to compare the names
+        try:
+            raw = pe.get_data(probe_rva + 8, probe_size)
+        except PEFormatError:
+            raw = b""
+        if b"\x00" in raw:
+            name = raw[:raw.index(b"\x00")]
+        elif len(raw) < probe_size:
+            name = raw
+        else:
+            name = None
         # Keep this a strict check for known stream names since we don't
         # want to accidentally recover a random pointer that happens to
         # point at something that looks like a stream entry.
@@ -303,6 +314,8 @@ class ClrMetaData(DataContainer):
         struct_format = _copymod.deepcopy(self.__class__._format)
         struct_data = pe.get_data(rva, size)
         self.size = len(struct_data)
+        # streams inside the metadata share this buffer
+        self._block: bytes = struct_data
         min_header_size = Structure(self.__class__._format).sizeof()
         if len(struct_data) < min_header_size:
             raise errors.dnFormatError(
@@ -351,14 +364,21 @@ class ClrMetaData(DataContainer):
         metadata_struct.__unpack__(struct_data)
 
         self.struct = metadata_struct
+        self.streams = dict()
+        self.streams_list = list()
+        self._tables_stream: Optional[stream.MetaDataTables] = None
 
         if metadata_struct.NumberOfStreams > 0:
             # parse the streams table
             streams_table_rva = metadata_rva + struct_size
             self.parse_stream_table(pe, streams_table_rva)
+            self._tables_stream = self._select_tables_stream()
+            unparsed = self._unparsed_tables_streams(pe)
 
             # parse each stream
             for s in self.streams_list:
+                if id(s) in unparsed:
+                    continue
                 try:
                     s.parse(self.streams_list, lazy_load=lazy_load)
                 except (errors.dnFormatError, PEFormatError) as e:
@@ -367,13 +387,46 @@ class ClrMetaData(DataContainer):
                     pe.add_warning(str(e))
                     logger.warning("unable to parse stream: %s: %s", s.struct.Name, e)
 
+    def _select_tables_stream(self) -> Optional["stream.MetaDataTables"]:
+        """Pick the tables stream for mdtables, the last "#~" or "#-"."""
+        candidates = [s for s in self.streams_list if isinstance(s, stream.MetaDataTables)]
+        if not candidates:
+            return None
+        return candidates[-1]
+
+    def _unparsed_tables_streams(self, pe: dnPE) -> Set[int]:
+        """Tables streams beyond stream.MAX_TABLES_STREAMS are not parsed."""
+        others = [
+            s for s in self.streams_list
+            if isinstance(s, stream.MetaDataTables) and s is not self._tables_stream
+        ]
+        skipped = others[stream.MAX_TABLES_STREAMS - 1:]
+        if skipped:
+            pe.add_warning("Parsing {} of {} .NET metadata tables streams".format(
+                stream.MAX_TABLES_STREAMS, len(others) + 1))
+            logger.warning("parsing %d of %d metadata tables streams", stream.MAX_TABLES_STREAMS, len(others) + 1)
+        return set(id(s) for s in skipped)
+
     def parse_stream_table(self, pe: dnPE, streams_table_rva):
         streams_list = list()
         streams_dict = dict()
+        # one copy per (rva, size) of data outside the metadata
+        copies: Dict[Tuple[int, int], bytes] = dict()
+        copy_budget = [len(pe.__data__)]
+        metadata_end_rva = self.rva + self.size
+        duplicate_names = set()
         # pointer to current stream's table entry
         stream_entry_rva = streams_table_rva
         for i in range(self.struct.NumberOfStreams):
-            stream = ClrStreamFactory.createStream(pe, stream_entry_rva, self.rva)
+            # a header is at least 12 bytes and must lie inside the metadata
+            if stream_entry_rva + 12 > metadata_end_rva:
+                logger.warning("stream header %d is outside the metadata, ignoring %d more", i + 1,
+                               self.struct.NumberOfStreams - i)
+                pe.add_warning("Stream header {} is outside the .NET metadata".format(i + 1))
+                break
+            stream = ClrStreamFactory.createStream(
+                pe, stream_entry_rva, self.rva, metadata_block=self._block, copies=copies, copy_budget=copy_budget,
+            )
             if not stream:
                 logger.warning("Invalid .NET stream: {}".format(i + 1))
                 pe.add_warning("Invalid .NET stream: {}".format(i + 1))
@@ -389,9 +442,8 @@ class ClrMetaData(DataContainer):
 
             streams_list.append(stream)
             name = stream.struct.Name
-            if name in streams_dict:
-                # if a stream with this name already exists.
-                # this is not fatal, just unusual.
+            if name in streams_dict and name not in duplicate_names:
+                duplicate_names.add(name)
                 pe.add_warning("Duplicate .NET stream name '{!r}'".format(name))
                 logger.warning("Duplicate .NET stream name: %s", name)
 
@@ -545,8 +597,7 @@ class ClrData(DataContainer):
                 self.guids = s
             elif isinstance(s, stream.BlobHeap):
                 self.blobs = s
-            elif isinstance(s, stream.MetaDataTables):
-                self.mdtables: stream.MetaDataTables = s
+        self.mdtables = self.metadata._tables_stream
 
         if not lazy_load:
             self._init_resources(pe)
@@ -626,13 +677,28 @@ class ClrStreamFactory(object):
 
     @classmethod
     def createStream(
-        cls, pe: dnPE, stream_entry_rva: int, metadata_rva: int
+        cls,
+        pe: dnPE,
+        stream_entry_rva: int,
+        metadata_rva: int,
+        metadata_block: Optional[bytes] = None,
+        copies: Optional[Dict[Tuple[int, int], bytes]] = None,
+        copy_budget: Optional[List[int]] = None,
     ) -> Optional[base.ClrStream]:
+        """Parse a stream header and create the stream."""
         try:
             # start with structure template
             struct_format = _copymod.deepcopy(cls._template_format)
             # read name
-            name = pe.get_string_at_rva(stream_entry_rva + 8)
+            name = None
+            if metadata_block is not None:
+                name_offset = stream_entry_rva + 8 - metadata_rva
+                if 0 <= name_offset < len(metadata_block):
+                    end = metadata_block.find(b"\x00", name_offset)
+                    if end >= 0:
+                        name = metadata_block[name_offset:end]
+            if name is None:
+                name = pe.get_string_at_rva(stream_entry_rva + 8)
             if name is None:
                 logger.warning("failed to read stream name")
                 return None
@@ -652,9 +718,27 @@ class ClrStreamFactory(object):
             # remove trailing NULLs from name
             stream_struct.Name = stream_struct.Name.rstrip(b"\x00")
             stream_rva = metadata_rva + stream_struct.Offset
-            stream_data = pe.get_data(
-                stream_rva, stream_struct.Size
-            )
+            stream_data: Union[bytes, memoryview]
+            block_end = stream_struct.Offset + stream_struct.Size
+            if metadata_block is not None and block_end <= len(metadata_block):
+                stream_data = memoryview(metadata_block)[stream_struct.Offset:block_end]
+            elif copies is not None and (stream_rva, stream_struct.Size) in copies:
+                stream_data = copies[(stream_rva, stream_struct.Size)]
+            elif copies is not None and copy_budget is not None:
+                if copy_budget[0] <= 0:
+                    if len(copy_budget) == 1:
+                        logger.warning("stream data outside the metadata exceeds the file size, ignoring stream data")
+                        copy_budget.append(0)
+                    pe.add_warning("Ignoring data of .NET stream {!r} outside the metadata".format(name))
+                    stream_data = b""
+                else:
+                    stream_data = pe.get_data(stream_rva, min(stream_struct.Size, copy_budget[0]))
+                    copy_budget[0] -= len(stream_data)
+                    copies[(stream_rva, stream_struct.Size)] = stream_data
+            else:
+                stream_data = pe.get_data(
+                    stream_rva, stream_struct.Size
+                )
             name = stream_struct.Name
             # use GenericStream for any non-standard streams
             stream_class = cls._name_type_map.get(name, stream.GenericStream)
