@@ -615,10 +615,17 @@ class ClrData(DataContainer):
         parsing `ManifestResourceRow.Implementation` requires all tables to be loaded.
         """
         self._resources = []
+        # rows pointing at the same resource share its data
+        shared: Dict[Tuple[int, int], resource.InternalResource] = dict()
+        duplicates: List[Tuple[resource.InternalResource, resource.InternalResource]] = list()
+        budget = len(pe.__data__)
+        budget_warned = False
         # parse the resources
         if self.struct.ResourcesRva > 0 and self.mdtables and self.mdtables.ManifestResource and self.mdtables.ManifestResource.num_rows > 0:
             # for each row
             for row in self.mdtables.ManifestResource.rows:
+                if row is None or not hasattr(row, "Offset"):
+                    continue
                 # TODO: handle external resources
                 if row.Implementation is None:
                     # internal resource, embedded in this file
@@ -635,6 +642,24 @@ class ClrData(DataContainer):
                         continue
                     size = int.from_bytes(buf, byteorder="little")
                     rsrc_rva = rva + 4
+                    first = shared.get((rsrc_rva, size))
+                    if first is not None:
+                        res = resource.InternalResource(row.Name, row.Flags.mrPublic, row.Flags.mrPrivate)
+                        res.rva = rsrc_rva
+                        res.size = size
+                        res.data = first.data
+                        self._resources.append(res)
+                        duplicates.append((res, first))
+                        continue
+                    if size > len(pe.__data__):
+                        pe.add_warning("CLR resource parse error, expected more data at rva 0x{:02x}".format(rsrc_rva))
+                        continue
+                    if size > budget:
+                        pe.add_warning("CLR resource parse error, resources at rva 0x{:02x} exceed the file size".format(rsrc_rva))
+                        if not budget_warned:
+                            logger.warning("resources exceed the file size, ignoring the resource at rva 0x%x", rsrc_rva)
+                            budget_warned = True
+                        continue
                     try:
                         rdata = pe.get_data(rsrc_rva, size)
                     except PEFormatError as e:
@@ -649,14 +674,25 @@ class ClrData(DataContainer):
                     res.size = size
                     res.data = rdata
                     self._resources.append(res)
+                    shared[(rsrc_rva, size)] = res
+                    budget -= size
+            duplicate_ids = set(id(d) for d, _ in duplicates)
+            read_budget = [resource.MAX_RESOURCE_READ_BYTES]
             for rsrc in self._resources:
+                if id(rsrc) in duplicate_ids:
+                    continue
                 try:
-                    rsrc.parse()
+                    if isinstance(rsrc, resource.InternalResource):
+                        rsrc.parse(budget=read_budget)
+                    else:
+                        rsrc.parse()
                 except errors.dnFormatError as e:
                     if isinstance(rsrc, resource.InternalResource):
                         pe.add_warning("CLR resource parse error for '{}' at 0x{:02x}: {}".format(rsrc.name, rsrc.rva, str(e)))
                     else:
                         pe.add_warning("CLR resource parse error for '{}': {}".format(rsrc.name, str(e)))
+            for dup, first in duplicates:
+                dup.data = first.data
 
 
 class ClrStreamFactory(object):

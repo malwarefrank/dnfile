@@ -286,6 +286,13 @@ def overlapping_resources(m: int, size: int) -> bytes:
     return pe32(metadata([(b"#~", t), (b"#Strings", STRINGS)]), resources=res)
 
 
+def unreadable_then_raw_resource() -> bytes:
+    """Two ManifestResource rows: the first declares a size larger than the file, the second is a 4-byte resource."""
+    res = struct.pack("<I", 0xFFFFFFF0) + struct.pack("<I", 4) + b"DATA"
+    t = tables_stream({MODULE: 1, MANIFESTRESOURCE: 2}, MODULE_ROW + _manifest_rows([0, 4]))
+    return pe32(metadata([(b"#~", t), (b"#Strings", STRINGS)]), resources=res)
+
+
 def _resource_set_header(n: int) -> bytes:
     reader = b"System.Resources.ResourceReader"
     rs = struct.pack("<III", 0xBEEFCACE, 1, len(reader) + 1) + bytes([len(reader)]) + reader
@@ -339,6 +346,20 @@ def resource_set_shared(n: int, size: int, mode: str = "name") -> bytes:
         names = compressed(2) + b"a\0" + struct.pack("<I", 0)
         rs += struct.pack("<I", len(rs) + 4 + len(names)) + names
         rs += bytes([0x20]) + struct.pack("<I", size) + b"C" * size
+    return _one_resource(rs)
+
+
+def resource_set_overlapping_names(n: int, size: int) -> bytes:
+    """
+    One ResourceSet with `n` entries whose names start at offsets 0, 4, 8, ...
+    of a `size`-byte name section; every offset reads a four-byte length that
+    covers most of the section.
+    """
+    rs = _resource_set_header(n)
+    rs += b"\0\0\0\0" * n                                     # name hashes
+    rs += b"".join(struct.pack("<I", 4 * i) for i in range(n))   # name offsets
+    names = compressed(size) * (size // 4)
+    rs += struct.pack("<I", len(rs) + 4 + len(names)) + names
     return _one_resource(rs)
 
 

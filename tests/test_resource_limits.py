@@ -339,3 +339,63 @@ def test_heap_lookup_budget_is_shared_by_tables_streams(monkeypatch):
     names = [[row.Name for row in s.ModuleRef.rows] for s in tables_streams]
     assert [n is not None for n in names[0]] == [True] * 3 + [False] * 7
     assert names[1] == [None] * 10
+
+
+def test_resource_set_count_larger_than_resource():
+    r = parse_isolated("resource_set_count", 0xFFFFFFFF)
+    assert r["resources"] == 1
+    assert r["entries"] == 0
+    assert any("resources need" in w for w in r["pe_warnings"])
+
+
+def test_rows_sharing_one_resource():
+    r = parse_isolated("shared_resource", 2000, 1000000)
+    assert r["resources"] == 2000
+
+
+def test_rows_with_overlapping_resources():
+    r = parse_isolated("overlapping_resources", 2000, 1000000)
+    assert warned(r, "exceed the file size")
+
+
+def test_unreadable_resource_does_not_hide_later_ones():
+    import synthetic
+
+    import dnfile
+
+    dn = dnfile.dnPE(data=synthetic.unreadable_then_raw_resource())
+    assert [r.data for r in dn.net.resources] == [b"DATA"]
+
+
+def test_resource_entries_sharing_one_name():
+    r = parse_isolated("resource_set_shared", 2000, 1000000, "name")
+    assert r["entries"] == 2000
+
+
+def test_resource_entries_sharing_one_value():
+    r = parse_isolated("resource_set_shared", 2000, 1000000, "value")
+    assert r["entries"] == 2000
+
+
+def test_resource_entries_with_overlapping_names():
+    # 2,000 names of about 1 MB each, all inside one 1 MB section
+    r = parse_isolated("resource_set_overlapping_names", 2000, 1000000)
+    assert r["entries"] == 2000
+    assert any("names and values exceed" in w for w in r["pe_warnings"])
+
+
+def test_resource_set_entries():
+    import synthetic
+
+    import dnfile
+
+    dn = dnfile.dnPE(data=synthetic.resource_set(["one", "two"], [b"1", b"22"]))
+    rs = dn.net.resources[0].data
+    assert [e.name for e in rs.entries] == ["one", "two"]
+    assert [e.value for e in rs.entries] == [b"1", b"22"]
+    assert [e.type_name for e in rs.entries] == ["System.ByteArray"] * 2
+
+    dn = dnfile.dnPE(data=synthetic.resource_set_shared(3, 10, "value"))
+    entries = dn.net.resources[0].data.entries
+    assert [e.value for e in entries] == [b"C" * 10] * 3
+    assert len(set(id(e) for e in entries)) == 3
