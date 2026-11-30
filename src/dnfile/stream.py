@@ -27,6 +27,16 @@ logger = logging.getLogger(__name__)
 # maximum number of tables streams to parse
 MAX_TABLES_STREAMS = 4
 
+# list entries allowed before list runs may no longer overlap
+MAX_LIST_ENTRIES = 1000000
+
+
+class TablesBudget(object):
+    """Limits shared by the tables streams of one file."""
+
+    def __init__(self):
+        self.list_entries: List[int] = [MAX_LIST_ENTRIES]
+
 
 class GenericStream(base.ClrStream):
     """
@@ -481,11 +491,13 @@ class MetaDataTables(base.ClrStream):
         self.GenericParamConstraint: Optional[mdtable.GenericParamConstraint] = None
         self.Unused: Optional[mdtable.Unused] = None
 
-    def parse(self, streams: List[base.ClrStream], lazy_load=False):
+    def parse(self, streams: List[base.ClrStream], lazy_load=False, budgets: Optional[TablesBudget] = None):
         """
         this may raise an exception if the data cannot be parsed correctly.
         however, `self` may still be partially initialized with *some* data.
         """
+        if budgets is None:
+            budgets = TablesBudget()
         STRINGS_MASK = 0x01
         GUIDS_MASK = 0x02
         BLOBS_MASK = 0x04
@@ -636,7 +648,7 @@ class MetaDataTables(base.ClrStream):
                     self._loaded = True
                     # parse_rows is redundant for lazy loading
                     for table in self.tables_list:
-                        table.parse(self.tables_list)
+                        table.parse(self.tables_list, list_budget=budgets.list_entries)
 
             # Setup lazy loading for all tables
             for table in self.tables_list:
@@ -697,7 +709,7 @@ class MetaDataTables(base.ClrStream):
             #### finalize parsing each table
             # For each row, de-references indexes in the .struct and populates row attributes.
             for table in self.tables_list:
-                table.parse(self.tables_list)
+                table.parse(self.tables_list, list_budget=budgets.list_entries)
 
         # raise warning/error
         if deferred_exceptions:

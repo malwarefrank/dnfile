@@ -173,11 +173,12 @@ def stream_headers_distinct(n: int, region: int) -> bytes:
     return pe32(md, md_size=len(md), trailer=b"\0" * region)
 
 
-def alternating_lists(n: int, alternate: bool = True) -> bytes:
+def alternating_lists(n: int, alternate: bool = True, streams: int = 1) -> bytes:
     """
     Module, `n` TypeDef and `n` MethodDef rows.  With `alternate`, the
     TypeDef.MethodList column is 1, 0xFFFF, 1, 0xFFFF, ...; otherwise it is
-    1, 2, 3, ... (one method per type).
+    1, 2, 3, ... (one method per type).  `streams` "#~" headers cover the
+    rows.
     """
     rows = MODULE_ROW
     for r in range(n):
@@ -185,7 +186,7 @@ def alternating_lists(n: int, alternate: bool = True) -> bytes:
         rows += struct.pack("<IHHHHH", 0, 1, 0, 0, 1, ml)
     rows += b"\0" * (14 * n)
     t = tables_stream({MODULE: 1, TYPEDEF: n, METHODDEF: n}, rows)
-    return pe32(metadata([(b"#~", t), (b"#Strings", STRINGS)]))
+    return pe32(repeat_tables_stream([(b"#~", t), (b"#Strings", STRINGS)], streams))
 
 
 def duplicate_tables_stream(bad_rows: int = 0x7FFFFFF) -> bytes:

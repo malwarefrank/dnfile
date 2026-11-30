@@ -277,6 +277,9 @@ class MDTableRow(abc.ABC):
     _struct_enums: Dict[str, Tuple[str, Type[enum.IntEnum]]]         # also enum.IntEnum subclassA
     _struct_lists: Dict[str, Tuple[str, str]]                        # also Metadata table name
 
+    _prev_row: Optional["MDTableRow"]
+    _list_budget: Optional[List[int]]
+
     def __init__(
         self,
         tables_rowcounts: List[Optional[int]],
@@ -533,6 +536,11 @@ class MDTableRow(abc.ABC):
                         logger.warning("failed to fetch index reference: unable to parse data")
 
     def _parse_struct_lists(self, tables, next_row):
+        prev_row = self.__dict__.pop("_prev_row", None)
+        budget = self.__dict__.pop("_list_budget", None)
+        keep_in_order = budget is not None and budget[0] <= 0
+        self._list_starts: Dict[str, int] = {}
+        self._list_clamped = False
         # if lists
         if hasattr(self.__class__, "_struct_lists") and tables:
             for struct_name, (attr_name, table_name) in self.__class__._struct_lists.items():
@@ -554,7 +562,13 @@ class MDTableRow(abc.ABC):
 
                 run_start_index = getattr(self.struct, struct_name, None)
                 if run_start_index is not None:
-                    max_row = table.num_rows
+                    # once over budget, keep runs in table order so they cannot overlap
+                    prev_start = getattr(prev_row, "_list_starts", {}).get(struct_name) if prev_row is not None else None
+                    if keep_in_order and prev_start is not None and run_start_index < prev_start:
+                        run_start_index = prev_start
+                        self._list_clamped = True
+                    self._list_starts[struct_name] = run_start_index
+                    max_row = min(table.num_rows, len(table.rows))
                     if next_row is not None:
                         # then we read from the target table,
                         # from the row referenced by this row,
@@ -563,6 +577,8 @@ class MDTableRow(abc.ABC):
                         next_row_reference = getattr(next_row.struct, struct_name, None)
                         run_end_index = max_row
                         if next_row_reference is not None:
+                            if keep_in_order:
+                                next_row_reference = max(next_row_reference, run_start_index)
                             # row end index is inclusive so row end index must equal next row index minus 1, if less than max row
                             run_end_index = min(next_row_reference - 1, max_row)
 
@@ -579,6 +595,8 @@ class MDTableRow(abc.ABC):
                         # row indexes are inclusive, so our range goes to end+1
                         for row_index in range(run_start_index, run_end_index + 1):
                             run.append(MDTableIndex(table, row_index))
+                        if budget is not None:
+                            budget[0] -= len(run)
 
                 setattr(self, attr_name, run)
 
@@ -975,7 +993,7 @@ class ClrMetaDataTable(Generic[RowType]):
             )
             offset += self.row_size
 
-    def parse(self, tables: List["ClrMetaDataTable"]):
+    def parse(self, tables: List["ClrMetaDataTable"], list_budget: Optional[List[int]] = None):
         """
         Fully parse the table, resolving references to heaps, indexes into other
         tables, and coded indexes into other tables.
@@ -984,19 +1002,34 @@ class ClrMetaDataTable(Generic[RowType]):
         called on each.
         """
 
+        rows = list(self.rows)
+        # find each next row in one pass
+        next_rows: List[Optional[RowType]] = [None] * len(rows)
+        following: Optional[RowType] = None
+        for i in range(len(rows) - 1, -1, -1):
+            next_rows[i] = following
+            if rows[i] is not None:
+                following = rows[i]
+
+        prev_row: Optional[RowType] = None
+        clamped = 0
         # for each row in table
-        for i, row in enumerate(self.rows):
+        for i, row in enumerate(rows):
             if row is None or getattr(row, "_data", b"") == b"":
                 continue
 
-            next_row = None
-            for candidate in self.rows[i + 1:]:
-                if candidate is not None:
-                    next_row = candidate
-                    break
-
-            # fully parse the row
-            row.parse(tables, next_row=next_row)
+            row._prev_row = prev_row
+            row._list_budget = list_budget
+            row.parse(tables, next_row=next_rows[i])
+            if getattr(row, "_list_clamped", False):
+                clamped += 1
+            prev_row = row
+        if clamped:
+            logger.warning(
+                "Metadata table %s: list entries exceed the budget and %d rows have a list start below the "
+                "previous row's; their lists were shortened",
+                self.name, clamped
+            )
         self._loaded = LoadState.Loaded
 
     def __getitem__(self, index: int) -> Optional[RowType]:

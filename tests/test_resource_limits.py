@@ -172,3 +172,80 @@ def test_streams_can_be_pickled():
     extra = [s for s in dn.net.metadata.streams_list if s.struct.Name == b"#Z"]
     copies = pickle.loads(pickle.dumps(extra))
     assert [s.__data__ for s in copies] == [s.__data__ for s in extra]
+
+
+def test_alternating_list_columns():
+    # TypeDef.MethodList 1, 0xFFFF, 1, ...: every second type would own all methods
+    r = parse_isolated("alternating_lists", 12000)
+    assert r["tables"]["TypeDef"] == 12000
+    # runs are built as before until 1,000,000 list entries, then kept in order
+    assert r["list_entries"] <= 1000000 + 12000
+    assert warned(r, "list start below the")
+
+
+def test_large_table_parses_in_linear_time():
+    # quadratic before: 50,000 rows took 5.3 s on x86-64, 150,000 rows take
+    # about nine times as long
+    r = parse_isolated("typerefs", 150000)
+    assert r["tables"]["TypeRef"] == 150000
+
+
+def test_list_runs_of_valid_tables():
+    import synthetic
+
+    import dnfile
+
+    dn = dnfile.dnPE(data=synthetic.alternating_lists(6, alternate=False))
+    runs = [[m.row_index for m in row.MethodList] for row in dn.net.mdtables.TypeDef]
+    assert runs == [[1], [2], [3], [4], [5], [6]]
+
+
+def test_list_runs_of_unordered_columns():
+    import synthetic
+
+    import dnfile
+
+    # within the budget, runs are what they were before: each row's run ends
+    # where the next row's starts
+    dn = dnfile.dnPE(data=synthetic.alternating_lists(6))
+    runs = [[m.row_index for m in row.MethodList] for row in dn.net.mdtables.TypeDef]
+    assert runs == [[1, 2, 3, 4, 5, 6], [], [1, 2, 3, 4, 5, 6], [], [1, 2, 3, 4, 5, 6], []]
+
+
+def test_list_runs_kept_in_order_after_the_budget(monkeypatch):
+    import synthetic
+
+    import dnfile
+
+    # with no budget left, a start below the previous start (0xFFFF) is raised
+    # to it, past the end of the table
+    monkeypatch.setattr(dnfile.stream, "MAX_LIST_ENTRIES", 0)
+    dn = dnfile.dnPE(data=synthetic.alternating_lists(6))
+    runs = [[m.row_index for m in row.MethodList] for row in dn.net.mdtables.TypeDef]
+    assert runs == [[1, 2, 3, 4, 5, 6], [], [], [], [], []]
+
+
+def test_list_budget_is_shared_by_tables_streams(monkeypatch):
+    import synthetic
+
+    import dnfile
+
+    # two "#~" headers over the same rows.  the first stream uses up the
+    # budget in its third row, so the second stream keeps its runs in order
+    # from the start
+    monkeypatch.setattr(dnfile.stream, "MAX_LIST_ENTRIES", 7)
+    dn = dnfile.dnPE(data=synthetic.alternating_lists(6, streams=2))
+    tables_streams = [s for s in dn.net.metadata.streams_list if isinstance(s, dnfile.stream.MetaDataTables)]
+    runs = [[[m.row_index for m in row.MethodList] for row in s.TypeDef] for s in tables_streams]
+    assert runs[0] == [[1, 2, 3, 4, 5, 6], [], [1, 2, 3, 4, 5, 6], [], [], []]
+    assert runs[1] == [[1, 2, 3, 4, 5, 6], [], [], [], [], []]
+
+
+def test_alternating_list_columns_in_many_tables_streams():
+    # four "#~" headers over 6,000 TypeDef and 6,000 MethodDef rows: 18 million
+    # list entries per stream without a budget
+    r = parse_isolated("alternating_lists", 6000, True, 4)
+    assert r["streams"] == 5
+    assert r["tables"]["TypeDef"] == 6000
+    # the first stream uses up the budget; mdtables is the last one
+    assert r["list_entries"] <= 6000

@@ -375,12 +375,15 @@ class ClrMetaData(DataContainer):
             self._tables_stream = self._select_tables_stream()
             unparsed = self._unparsed_tables_streams(pe)
 
-            # parse each stream
+            budgets = stream.TablesBudget()
             for s in self.streams_list:
                 if id(s) in unparsed:
                     continue
                 try:
-                    s.parse(self.streams_list, lazy_load=lazy_load)
+                    if isinstance(s, stream.MetaDataTables):
+                        s.parse(self.streams_list, lazy_load=lazy_load, budgets=budgets)
+                    else:
+                        s.parse(self.streams_list, lazy_load=lazy_load)
                 except (errors.dnFormatError, PEFormatError) as e:
                     # other streams may parse, so add to warnings and continue
                     pe.add_warning("Unable to parse stream {!r}".format(s.struct.Name))
