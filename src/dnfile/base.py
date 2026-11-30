@@ -79,6 +79,7 @@ class ClrStream(abc.ABC):
     @__data__.setter
     def __data__(self, value: bytes):
         self._stream_data = value
+        self.__dict__.pop("_last_nul_offset", None)
 
     def __getstate__(self):
         state = self.__dict__.copy()
@@ -197,10 +198,63 @@ class HeapItem(abc.ABC):
         return False
 
 
+class HeapLookupBudget(object):
+    """Number of heap bytes that row parsing may still read."""
+
+    def __init__(self, limit: int):
+        self.remaining: int = limit
+        self.exhausted: bool = False
+
+    def spend(self, n: int) -> bool:
+        if self.remaining < 0:
+            if not self.exhausted:
+                self.exhausted = True
+                logger.warning("heap lookups while parsing rows exceed the budget; further references are not resolved")
+            return False
+        self.remaining -= n
+        return True
+
+
+def _clone_heap_item(item):
+    new = item.__class__.__new__(item.__class__)
+    new.__dict__.update(item.__dict__)
+    return new
+
+
 class ClrHeap(ClrStream):
+    _row_items: Optional[Dict[int, Any]] = None
+    _row_budget: Optional[HeapLookupBudget] = None
+
     @abc.abstractmethod
     def get(self, index: int):
         raise NotImplementedError()
+
+    def _lookup_cost(self, index: int, item) -> int:
+        if item is None:
+            return 1
+        return item.raw_size
+
+    def begin_row_lookups(self, budget: HeapLookupBudget):
+        self._row_items = {}
+        self._row_budget = budget
+
+    def end_row_lookups(self):
+        self._row_items = None
+        self._row_budget = None
+
+    def get_for_row(self, index: int):
+        """get(index) for a reference from a table row."""
+        if self._row_items is None or self._row_budget is None or not isinstance(index, int):
+            return self.get(index)
+        if index in self._row_items:
+            item = self._row_items[index]
+            return None if item is None else _clone_heap_item(item)
+        if not self._row_budget.spend(0):
+            return None
+        item = self.get(index)
+        self._row_budget.spend(self._lookup_cost(index, item))
+        self._row_items[index] = item
+        return item
 
 
 class RowStruct(Structure):
@@ -428,7 +482,7 @@ class MDTableRow(abc.ABC):
 
                 i = getattr(self.struct, struct_name, None)
                 try:
-                    s = self._strings.get(i)
+                    s = self._strings.get_for_row(i)
                     setattr(self, attr_name, s)
                 except UnicodeDecodeError:
                     s = self._strings.get(i, as_bytes=True)
@@ -463,7 +517,7 @@ class MDTableRow(abc.ABC):
                     logger.warning("failed to fetch blob: no blob table")
                     continue
                 try:
-                    b = self._blobs.get(getattr(self.struct, struct_name, None))
+                    b = self._blobs.get_for_row(getattr(self.struct, struct_name, None))
                     setattr(self, attr_name, b)
                 except (IndexError, TypeError):
                     logger.warning("failed to fetch blob: unable to parse data")

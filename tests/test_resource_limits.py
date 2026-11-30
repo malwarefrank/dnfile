@@ -249,3 +249,93 @@ def test_alternating_list_columns_in_many_tables_streams():
     assert r["tables"]["TypeDef"] == 6000
     # the first stream uses up the budget; mdtables is the last one
     assert r["list_entries"] <= 6000
+
+
+def test_rows_sharing_one_large_blob():
+    r = parse_isolated("shared_blob", 1000, 1000000)
+    assert r["tables"]["Field"] == 1000
+
+
+def test_rows_sharing_one_large_string():
+    r = parse_isolated("shared_string", 2000, 1000000)
+    assert r["tables"]["ModuleRef"] == 2000
+
+
+def test_strings_heap_without_terminator():
+    r = parse_isolated("shared_string", 2000, 4000000, False)
+    assert r["tables"]["ModuleRef"] == 2000
+
+
+def test_rows_referencing_overlapping_strings():
+    # 4,000 different suffixes of one 1 MB string
+    r = parse_isolated("suffix_strings", 4000, 1000000)
+    assert r["tables"]["ModuleRef"] == 4000
+    assert warned(r, "exceed the budget")
+
+
+def test_small_blob_at_the_start_of_a_large_heap():
+    # each lookup used to copy the heap from the index to its end:
+    # 20,000 rows on 8 MB took 9.8 s on x86-64, this input four times as long
+    r = parse_isolated("blob_scan", 40000, 16000000)
+    assert r["tables"]["Field"] == 40000
+
+
+def test_walking_the_user_strings_heap():
+    r = parse_isolated("user_strings", 400000, action="walk_user_strings")
+    assert r["user_strings"] == 400000
+
+
+def test_shared_heap_items_are_separate_objects():
+    import synthetic
+
+    import dnfile
+
+    dn = dnfile.dnPE(data=synthetic.shared_blob(3, 100))
+    signatures = [row.Signature for row in dn.net.mdtables.Field]
+    assert all(s.value == b"A" * 100 for s in signatures)
+    assert len(set(id(s) for s in signatures)) == 3
+    item = dn.net.blobs.get(1)
+    assert item.value == b"A" * 100
+    assert item.raw_size == 101
+
+
+def test_strings_heap_lookups():
+    import dnfile
+    from dnfile.base import StreamStruct
+    from dnfile.stream import StringsHeap
+
+    def heap(data):
+        struct = StreamStruct(("IMAGE_CLR_STREAM", ["I,Offset", "I,Size", "12s,Name"]))
+        struct.Offset = 0
+        struct.Size = len(data)
+        struct.Name = b"#Strings"
+        return StringsHeap(0, struct, data)
+
+    h = heap(b"\0abc\0def")
+    assert h.get(1).value == "abc"
+    assert h.get(2).value == "bc"
+    assert h.get(4).value == ""
+    # no terminator after offset 5: unchanged behaviour, the last byte is dropped
+    assert h.get(5).value == "de"
+    assert h.get(1, max_length=2) is None
+    assert h.get(1, max_length=3).value == "abc"
+    big = heap(b"\0" + b"A" * 20)
+    assert big.get(1, max_length=10) is None
+    assert big.get(1, max_length=30).value == "A" * 19
+
+
+def test_heap_lookup_budget_is_shared_by_tables_streams(monkeypatch):
+    import synthetic
+
+    import dnfile
+
+    # two "#~" headers over 10 ModuleRef rows that name suffixes of a
+    # 100-byte string.  the first stream uses up a budget of 250 bytes, so
+    # the second stream resolves no name
+    monkeypatch.setattr(dnfile.stream, "HEAP_LOOKUP_FACTOR", 0)
+    monkeypatch.setattr(dnfile.stream, "HEAP_LOOKUP_MIN_BYTES", 250)
+    dn = dnfile.dnPE(data=synthetic.suffix_strings(10, 100, streams=2))
+    tables_streams = [s for s in dn.net.metadata.streams_list if isinstance(s, dnfile.stream.MetaDataTables)]
+    names = [[row.Name for row in s.ModuleRef.rows] for s in tables_streams]
+    assert [n is not None for n in names[0]] == [True] * 3 + [False] * 7
+    assert names[1] == [None] * 10

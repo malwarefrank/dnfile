@@ -253,11 +253,15 @@ def shared_string(k: int, size: int, nul: bool = True) -> bytes:
     return pe32(metadata([(b"#~", _moduleref_tables([1] * k, wide)), (b"#Strings", heap)]))
 
 
-def suffix_strings(k: int, size: int) -> bytes:
-    """`k` ModuleRef rows whose Name reference offsets 1..k of one `size`-byte string."""
+def suffix_strings(k: int, size: int, streams: int = 1) -> bytes:
+    """
+    `k` ModuleRef rows whose Name reference offsets 1..k of one `size`-byte
+    string.  `streams` "#~" headers cover the rows.
+    """
     heap = b"\0" + b"A" * size + b"\0"
     wide = len(heap) > 0xFFFF
-    return pe32(metadata([(b"#~", _moduleref_tables(list(range(1, k + 1)), wide)), (b"#Strings", heap)]))
+    t = _moduleref_tables(list(range(1, k + 1)), wide)
+    return pe32(repeat_tables_stream([(b"#~", t), (b"#Strings", heap)], streams))
 
 
 def _manifest_rows(offsets: List[int]) -> bytes:
