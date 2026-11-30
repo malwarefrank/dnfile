@@ -2156,7 +2156,8 @@ class ClrMetaDataTableFactory(object):
         guid_heap: Optional["stream.GuidHeap"],
         blob_heap: Optional["stream.BlobHeap"],
         mdtables: "stream.MetaDataTables",
-        lazy_load=False
+        lazy_load=False,
+        table_rva: Optional[int] = None,
     ) -> ClrMetaDataTable:
         if number not in cls._table_number_map:
             raise errors.dnFormatError("invalid table index")
@@ -2172,5 +2173,6 @@ class ClrMetaDataTableFactory(object):
             blob_heap,
             mdtables,
             lazy_load,
+            table_rva=table_rva,
         )
         return table

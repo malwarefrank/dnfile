@@ -753,7 +753,8 @@ class ClrMetaDataTable(Generic[RowType]):
         guid_heap: Optional["stream.GuidHeap"],
         blob_heap: Optional["stream.BlobHeap"],
         mdtables: "stream.MetaDataTables",
-        lazy_load=False
+        lazy_load=False,
+        table_rva: Optional[int] = None,
     ):
         """
         Given the tables' row counts, sorted flag, and heap info.
@@ -809,19 +810,23 @@ class ClrMetaDataTable(Generic[RowType]):
         # calculate the row size and table size in bytes
         fake_row = init_row()
         self.row_size = fake_row.row_size
-        table_size = self.row_size * self.num_rows
 
-        # sanity check: if table size is larger than the containing stream
-        if self.rva + table_size > mdtables.rva + mdtables.sizeof():
-            # initialize an empty row list
-            self.rows = []
-            # indicate error
-            logger.warning(f"Metadata table {self.name} with row_size {self.row_size} and num_rows {self.num_rows} does not fit in MD stream size {mdtables.sizeof()}")
-            # do not try to parse rows in this table
-            return
+        # the row count comes from the file, only create rows that fit in the stream
+        if table_rva is None:
+            available = mdtables.sizeof()
+        else:
+            available = mdtables.rva + mdtables.sizeof() - table_rva
+        available = max(0, available)
+        rows_to_parse: int = self.num_rows
+        if self.row_size > 0 and self.row_size * rows_to_parse > available:
+            rows_to_parse = available // self.row_size
+            logger.warning(
+                "Metadata table %s declares %d rows of %d bytes but only %d bytes remain in the stream; "
+                "parsing %d rows", self.name, self.num_rows, self.row_size, available, rows_to_parse
+            )
 
-        if lazy_load and num_rows > 0:
-            self.rows = _LazyList(self._lazy_parse_rows, num_rows)
+        if lazy_load and rows_to_parse > 0:
+            self.rows = _LazyList(self._lazy_parse_rows, rows_to_parse)
             try:
                 # `_get_row_size` uses the size of the first row.
                 self.rows[0] = init_row()
@@ -831,7 +836,7 @@ class ClrMetaDataTable(Generic[RowType]):
                 self.rows = []
         else:
             self.rows = []
-            for e in range(num_rows):
+            for e in range(rows_to_parse):
                 try:
                     self.rows.append(init_row())
                 except errors.dnFormatError:

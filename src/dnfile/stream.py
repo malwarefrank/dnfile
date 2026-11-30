@@ -568,7 +568,10 @@ class MetaDataTables(base.ClrStream):
         if header_struct.HeapOffsetSizes & EXTRA_DATA_MASK == EXTRA_DATA_MASK:
             cur_rva += 4
 
-        # initialize all tables
+        # track where each table starts
+        rows_rva = cur_rva
+        table_rva = cur_rva
+        row_starts: Dict[int, int] = {}
         for i in range(MAX_TABLES):
             # if table bit is set
             if header_struct.MaskValid & 2 ** i:
@@ -586,11 +589,15 @@ class MetaDataTables(base.ClrStream):
                         blob_heap,
                         self,
                         lazy_load,
+                        table_rva=table_rva,
                     )
                 except errors.dnFormatError as e:
                     table = None
                     deferred_exceptions.append(e)
                     logger.warning(str(e))
+                row_starts[i] = table_rva
+                if table is not None and table.row_size > 0 and table.num_rows > 0:
+                    table_rva += table.row_size * table.num_rows
                 if not table:
                     logger.warning("invalid .NET metadata table list @ %d RVA: 0x%x", i, cur_rva)
                     # Everything up to this point has been saved in the object and is accessible,
@@ -612,6 +619,9 @@ class MetaDataTables(base.ClrStream):
                 if table.name:
                     setattr(self, table.name, table)
 
+        # here, cur_rva points to start of table rows
+        cur_rva = rows_rva
+
         if lazy_load:
             self._loaded = False
             stream_end_rva = self.rva + self.sizeof()
@@ -627,6 +637,7 @@ class MetaDataTables(base.ClrStream):
 
             # Setup lazy loading for all tables
             for table in self.tables_list:
+                cur_rva = row_starts.get(table.number, cur_rva)
                 if table.row_size > 0 and table.num_rows > 0:
                     table.rva = cur_rva
                     table.file_offset = self.get_file_offset(table.rva)
@@ -654,6 +665,7 @@ class MetaDataTables(base.ClrStream):
             # here, cur_rva points to start of table rows
             stream_end_rva = self.rva + self.sizeof()
             for table in self.tables_list:
+                cur_rva = row_starts.get(table.number, cur_rva)
                 if table.row_size > 0 and table.num_rows > 0:
                     table.rva = cur_rva
                     table.file_offset = self.get_file_offset(cur_rva)
