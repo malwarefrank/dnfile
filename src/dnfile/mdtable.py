@@ -927,10 +927,32 @@ class EventMap(ClrMetaDataTable[EventMapRow]):
 #
 
 
+class EventPtrRowStruct(RowStruct):
+    Event_Index: int = 0
+
+
+class EventPtrRow(MDTableRow):
+    Event: MDTableIndex["EventRow"]
+
+    _struct_class = EventPtrRowStruct
+
+    _struct_indexes = {
+        "Event_Index": ("Event", "Event"),
+    }
+
+    def _compute_format(self):
+        event_size = self._clr_coded_index_struct_size(0, ("Event",))
+        return (
+            "CLR_METADATA_TABLE_EVENTPTR",
+            (event_size + ",Event_Index",),
+        )
+
+
 class EventPtr(ClrMetaDataTable):
     name = "EventPtr"
     number = 19
-    # TODO
+
+    _row_class = EventPtrRow
 
 
 #### Event Table
@@ -1029,10 +1051,32 @@ class PropertyMap(ClrMetaDataTable[PropertyMapRow]):
 #
 
 
+class PropertyPtrRowStruct(RowStruct):
+    Property_Index: int = 0
+
+
+class PropertyPtrRow(MDTableRow):
+    Property: MDTableIndex["PropertyRow"]
+
+    _struct_class = PropertyPtrRowStruct
+
+    _struct_indexes = {
+        "Property_Index": ("Property", "Property"),
+    }
+
+    def _compute_format(self):
+        property_size = self._clr_coded_index_struct_size(0, ("Property",))
+        return (
+            "CLR_METADATA_TABLE_PROPERTYPTR",
+            (property_size + ",Property_Index",),
+        )
+
+
 class PropertyPtr(ClrMetaDataTable):
     name = "PropertyPtr"
     number = 22
-    # TODO
+
+    _row_class = PropertyPtrRow
 
 
 #### Property Table
