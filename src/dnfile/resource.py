@@ -241,8 +241,8 @@ class ResourceTypeFactory(object):
             tsize = 16
             final_bytes = data[offset:offset + tsize]
             low, med, high, flags = struct.unpack("<IIII", final_bytes)
-            final_value = low | med << 8 | high << 16
-            scale = scale_mask & flags
+            final_value = low | med << 32 | high << 64
+            scale = (scale_mask & flags) >> 16
             if scale > 0:
                 final_value = final_value / 10**scale
             if sign_mask & flags:

@@ -349,6 +349,28 @@ def resource_set_shared(n: int, size: int, mode: str = "name") -> bytes:
     return _one_resource(rs)
 
 
+def resource_set_decimals(parts: List[Tuple[int, int]]) -> bytes:
+    """One ResourceSet with a Decimal per (96-bit integer, flags) pair, named "0", "1", ..."""
+    rs = _resource_set_header(len(parts))
+    rs += b"\0\0\0\0" * len(parts)              # name hashes
+    name_sect = b""
+    data_sect = b""
+    ptrs = []
+    for i, (number, flags) in enumerate(parts):
+        ptrs.append(len(name_sect))
+        enc = str(i).encode("utf-16-le")
+        name_sect += compressed(len(enc)) + enc + struct.pack("<I", len(data_sect))
+        data_sect += bytes([0x0E]) + number.to_bytes(12, "little") + struct.pack("<I", flags)
+    rs += b"".join(struct.pack("<I", p) for p in ptrs)
+    rs += struct.pack("<I", len(rs) + 4 + len(name_sect))
+    return _one_resource(rs + name_sect + data_sect)
+
+
+def many_decimals(n: int, flags: int) -> bytes:
+    """One ResourceSet with `n` Decimals at different offsets, all with the same flags."""
+    return resource_set_decimals([(i, flags) for i in range(n)])
+
+
 def resource_set_overlapping_names(n: int, size: int) -> bytes:
     """
     One ResourceSet with `n` entries whose names start at offsets 0, 4, 8, ...

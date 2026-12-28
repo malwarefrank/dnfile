@@ -399,3 +399,27 @@ def test_resource_set_entries():
     entries = dn.net.resources[0].data.entries
     assert [e.value for e in entries] == [b"C" * 10] * 3
     assert len(set(id(e) for e in entries)) == 3
+
+
+def test_decimal_values():
+    import synthetic
+
+    import dnfile
+
+    parts = [
+        (15, 1 << 16),                  # 1.5
+        (12345, 2 << 16 | 1 << 31),     # -123.45
+        (7, 0),
+        (1 << 32, 0),                   # needs the second 32 bits
+        (1 << 64, 0),                   # needs the third 32 bits
+    ]
+    dn = dnfile.dnPE(data=synthetic.resource_set_decimals(parts))
+    entries = dn.net.resources[0].data.entries
+    assert [e.type_name for e in entries] == ["System.Decimal"] * 5
+    assert [e.value for e in entries] == [1.5, -123.45, 7, 1 << 32, 1 << 64]
+
+
+def test_decimal_scale_is_not_used_unshifted():
+    # 10 ** 0xFF0000 for each value took minutes for a file of a few KB
+    r = parse_isolated("many_decimals", 400, 0x00FF0000)
+    assert r["entries"] == 400
