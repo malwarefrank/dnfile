@@ -5,6 +5,9 @@ from typing import Any, Dict, List, Tuple, Union, Optional
 
 from . import base, utils, errors, mdtable
 
+# limit on the name and value bytes read by all ResourceSets of a file
+MAX_RESOURCE_READ_BYTES = 256 * 1024 * 1024
+
 # References:
 #   https://ntcore.com/files/manifestres.htm
 #   https://github.com/0xd4d/dnlib/tree/master/src/DotNet/Resources
@@ -238,8 +241,8 @@ class ResourceTypeFactory(object):
             tsize = 16
             final_bytes = data[offset:offset + tsize]
             low, med, high, flags = struct.unpack("<IIII", final_bytes)
-            final_value = low | med << 8 | high << 16
-            scale = scale_mask & flags
+            final_value = low | med << 32 | high << 64
+            scale = (scale_mask & flags) >> 16
             if scale > 0:
                 final_value = final_value / 10**scale
             if sign_mask & flags:
@@ -276,14 +279,14 @@ class InternalResource(base.ClrResource):
     rva: int
     size: int
 
-    def parse(self):
+    def parse(self, budget=None):
         if not self.data:
             raise errors.rsrcFormatError("No data")
         # attempt to parse as a ResourceSet
         rs = ResourceSet(self.data, self)
         if rs.valid():
             self.data = rs
-            rs.parse()
+            rs.parse(budget)
         # otherwise treat as raw resource
 
 
@@ -354,7 +357,9 @@ class ResourceSet(object):
         # we have enough data, and it starts with the right signature
         return True
 
-    def parse(self):
+    def parse(self, budget=None):
+        if budget is None:
+            budget = [MAX_RESOURCE_READ_BYTES]
         # parse initial structure
         self.struct = ResourceSetStruct()
         offset = 0
@@ -391,6 +396,14 @@ class ResourceSet(object):
         over = offset % 8
         if over != 0:
             offset += 8 - over
+        # each entry needs a name hash and a name offset, four bytes each
+        needed = 8 * self.struct.NumberOfResources
+        if needed > len(self._data):
+            raise errors.rsrcFormatError(
+                "CLR ResourceSet error: {} resources need {} bytes at '{}', the resource has {}".format(
+                    self.struct.NumberOfResources, needed, self.parent.name if self.parent else "", len(self._data)
+                )
+            )
         for i in range(self.struct.NumberOfResources):
             e = ResourceEntry()
             e.struct.Hash = int.from_bytes(self._data[offset:offset + 4], byteorder="little")
@@ -408,28 +421,50 @@ class ResourceSet(object):
         self.struct.TableOfNames = offset
         rsrc_factory = ResourceTypeFactory()
         problems = list()
+        # read shared names and values once
+        names: Dict[int, Tuple[bytes, Optional[str], int]] = dict()
+        values: Dict[int, ResourceEntry] = dict()
         for e in self.entries:
+            if budget[0] < 0:
+                problems.append("CLR ResourceSet error: names and values exceed {} bytes at '{}'".format(
+                    MAX_RESOURCE_READ_BYTES, self.parent.name if self.parent else ""))
+                break
             offset = self.struct.TableOfNames + e.struct.NamePtr
-            try:
-                e.struct.Name, size = self.read_serialized_data(offset)
-                e.name = e.struct.Name.decode("utf-16")
-            except UnicodeDecodeError:
-                # entry name is initialized to None, so just ignore
-                pass
-            except ValueError:
-                # further entries may be ok; delay this exception
-                problems.append("CLR ResourceSet error: expected more data for entries at '{}' rsrc offset {}".format(self.parent.name, offset))
-                continue
+            if offset in names:
+                e.struct.Name, e.name, size = names[offset]
+            else:
+                name_offset = offset
+                try:
+                    e.struct.Name, size = self.read_serialized_data(offset)
+                    budget[0] -= len(e.struct.Name)
+                    e.name = e.struct.Name.decode("utf-16")
+                except UnicodeDecodeError:
+                    # entry name is initialized to None, so just ignore
+                    pass
+                except ValueError:
+                    # further entries may be ok; delay this exception
+                    problems.append("CLR ResourceSet error: expected more data for entries at '{}' rsrc offset {}".format(self.parent.name, offset))
+                    continue
+                names[name_offset] = (e.struct.Name, e.name, size)
             offset += size
             e.struct.DataOffset = int.from_bytes(self._data[offset:offset + 4], byteorder="little")
             if self.struct.DataSectionOffset is None:
                 continue
             e_data_offset = self.struct.DataSectionOffset + e.struct.DataOffset
+            if e_data_offset in values:
+                shared = values[e_data_offset]
+                e.struct.Type = shared.struct.Type
+                e.type_name = shared.type_name
+                e.data = shared.data
+                e.value = shared.value
+                continue
             try:
                 if self.struct.Version == 1:
                     rsrc_factory.read_rsrc_data_v1(self._data, e_data_offset, self.resource_types, e)
                 else:
                     rsrc_factory.read_rsrc_data_v2(self._data, e_data_offset, self.resource_types, e)
+                values[e_data_offset] = e
+                budget[0] -= len(e.data) if isinstance(e.data, (bytes, bytearray)) else 0
             except ValueError:
                 # further entries may be ok; delay this exception
                 if self.parent:

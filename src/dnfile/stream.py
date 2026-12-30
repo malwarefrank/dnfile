@@ -24,6 +24,24 @@ from .utils import read_compressed_int
 
 logger = logging.getLogger(__name__)
 
+# maximum number of tables streams to parse
+MAX_TABLES_STREAMS = 4
+
+# list entries allowed before list runs may no longer overlap
+MAX_LIST_ENTRIES = 1000000
+
+# row parsing may read FACTOR * heap size + MIN_BYTES from #Strings and #Blob
+HEAP_LOOKUP_FACTOR = 8
+HEAP_LOOKUP_MIN_BYTES = 16 * 1024 * 1024
+
+
+class TablesBudget(object):
+    """Limits shared by the tables streams of one file."""
+
+    def __init__(self):
+        self.list_entries: List[int] = [MAX_LIST_ENTRIES]
+        self.heap_lookups: Optional[base.HeapLookupBudget] = None
+
 
 class GenericStream(base.ClrStream):
     """
@@ -116,20 +134,38 @@ class StringsHeap(base.ClrHeap):
         Given an index (offset), read a null-terminated UTF-8 (or given encoding) string.
         Returns a HeapItemString, or None on error.
         """
-        if not self.__data__ or index is None or not max_length:
+        data = self.__data__
+        if not data or index is None or not max_length:
             return None
 
-        if index >= len(self.__data__):
+        if index >= len(data):
             raise IndexError("index out of range")
 
         offset = index
-        end = self.__data__.find(b"\x00", offset)
-        if end - offset > max_length:
-            return None
+        if offset > self._last_nul():
+            if len(data) - offset > max_length:
+                return None
+            end = -1
+        else:
+            end = data.find(b"\x00", offset, offset + max_length + 1)
+            if end < 0:
+                return None
 
-        item = HeapItemString(self.__data__[offset:end], rva=self.rva + offset, encoding=encoding)
+        item = HeapItemString(data[offset:end], rva=self.rva + offset, encoding=encoding)
 
         return item
+
+    def _last_nul(self) -> int:
+        last = getattr(self, "_last_nul_offset", None)
+        if last is None:
+            last = self.__data__.rfind(b"\x00")
+            self._last_nul_offset = last
+        return last
+
+    def _lookup_cost(self, index, item):
+        if item is None:
+            return min(MAX_STRING_LENGTH, max(0, self.sizeof() - index))
+        return item.raw_size + 1
 
 
 class BinaryHeap(base.ClrHeap):
@@ -166,8 +202,12 @@ class BinaryHeap(base.ClrHeap):
 
         offset = index
 
+        # only slice the item, not the rest of the heap
+        data = self.__data__
+        size = read_compressed_int(data[index:index + 4])
+        end = index + size[1] + size[0] if size is not None else index + 4
         try:
-            item = HeapItemBinary(self.__data__[index:], rva=self.rva + offset)
+            item = HeapItemBinary(data[index:end], rva=self.rva + offset)
         except ValueError as e:
             # possible invalid compressed int length, such as invalid leading flags.
             logger.warning(f"stream entry error - {e} @ RVA=0x{hex(self.rva + offset)}")
@@ -478,11 +518,13 @@ class MetaDataTables(base.ClrStream):
         self.GenericParamConstraint: Optional[mdtable.GenericParamConstraint] = None
         self.Unused: Optional[mdtable.Unused] = None
 
-    def parse(self, streams: List[base.ClrStream], lazy_load=False):
+    def parse(self, streams: List[base.ClrStream], lazy_load=False, budgets: Optional[TablesBudget] = None):
         """
         this may raise an exception if the data cannot be parsed correctly.
         however, `self` may still be partially initialized with *some* data.
         """
+        if budgets is None:
+            budgets = TablesBudget()
         STRINGS_MASK = 0x01
         GUIDS_MASK = 0x02
         BLOBS_MASK = 0x04
@@ -568,7 +610,10 @@ class MetaDataTables(base.ClrStream):
         if header_struct.HeapOffsetSizes & EXTRA_DATA_MASK == EXTRA_DATA_MASK:
             cur_rva += 4
 
-        # initialize all tables
+        # track where each table starts
+        rows_rva = cur_rva
+        table_rva = cur_rva
+        row_starts: Dict[int, int] = {}
         for i in range(MAX_TABLES):
             # if table bit is set
             if header_struct.MaskValid & 2 ** i:
@@ -586,11 +631,15 @@ class MetaDataTables(base.ClrStream):
                         blob_heap,
                         self,
                         lazy_load,
+                        table_rva=table_rva,
                     )
                 except errors.dnFormatError as e:
                     table = None
                     deferred_exceptions.append(e)
                     logger.warning(str(e))
+                row_starts[i] = table_rva
+                if table is not None and table.row_size > 0 and table.num_rows > 0:
+                    table_rva += table.row_size * table.num_rows
                 if not table:
                     logger.warning("invalid .NET metadata table list @ %d RVA: 0x%x", i, cur_rva)
                     # Everything up to this point has been saved in the object and is accessible,
@@ -612,6 +661,30 @@ class MetaDataTables(base.ClrStream):
                 if table.name:
                     setattr(self, table.name, table)
 
+        # here, cur_rva points to start of table rows
+        cur_rva = rows_rva
+
+        heaps = [h for h in (strings_heap, blob_heap) if h is not None]
+        budget_bytes = HEAP_LOOKUP_FACTOR * sum(h.sizeof() for h in heaps) + HEAP_LOOKUP_MIN_BYTES
+
+        def parse_all_tables():
+            if budgets.heap_lookups is None:
+                budgets.heap_lookups = base.HeapLookupBudget(budget_bytes)
+            budget = budgets.heap_lookups
+            self._heap_lookup_budget = budget
+            for h in heaps:
+                h.begin_row_lookups(budget)
+            try:
+                for table in self.tables_list:
+                    table.parse(self.tables_list, list_budget=budgets.list_entries)
+            finally:
+                for h in heaps:
+                    h.end_row_lookups()
+            if budget.exhausted:
+                deferred_exceptions.append(errors.dnFormatError(
+                    "heap references of metadata table rows exceed {} bytes".format(budget_bytes)
+                ))
+
         if lazy_load:
             self._loaded = False
             stream_end_rva = self.rva + self.sizeof()
@@ -622,11 +695,11 @@ class MetaDataTables(base.ClrStream):
                 if not self._loaded:
                     self._loaded = True
                     # parse_rows is redundant for lazy loading
-                    for table in self.tables_list:
-                        table.parse(self.tables_list)
+                    parse_all_tables()
 
             # Setup lazy loading for all tables
             for table in self.tables_list:
+                cur_rva = row_starts.get(table.number, cur_rva)
                 if table.row_size > 0 and table.num_rows > 0:
                     table.rva = cur_rva
                     table.file_offset = self.get_file_offset(table.rva)
@@ -654,6 +727,7 @@ class MetaDataTables(base.ClrStream):
             # here, cur_rva points to start of table rows
             stream_end_rva = self.rva + self.sizeof()
             for table in self.tables_list:
+                cur_rva = row_starts.get(table.number, cur_rva)
                 if table.row_size > 0 and table.num_rows > 0:
                     table.rva = cur_rva
                     table.file_offset = self.get_file_offset(cur_rva)
@@ -681,8 +755,7 @@ class MetaDataTables(base.ClrStream):
                     cur_rva += table.row_size * table.num_rows
             #### finalize parsing each table
             # For each row, de-references indexes in the .struct and populates row attributes.
-            for table in self.tables_list:
-                table.parse(self.tables_list)
+            parse_all_tables()
 
         # raise warning/error
         if deferred_exceptions:

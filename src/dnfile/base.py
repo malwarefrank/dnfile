@@ -59,14 +59,32 @@ class ClrStream(abc.ABC):
         self,
         metadata_rva: int,
         stream_struct: StreamStruct,
-        stream_data: bytes,
+        stream_data: Union[bytes, memoryview],
     ):
         self.struct: StreamStruct = stream_struct
         self.rva: int = metadata_rva + stream_struct.Offset
         self.file_offset: Optional[int] = None
-        self.__data__: bytes = stream_data
+        self._stream_data: Union[bytes, memoryview] = stream_data
         self._stream_table_entry_size = stream_struct.sizeof()
         self._data_size = len(stream_data)
+
+    @property
+    def __data__(self) -> bytes:
+        data = self._stream_data
+        if not isinstance(data, bytes):
+            data = bytes(data)
+            self._stream_data = data
+        return data
+
+    @__data__.setter
+    def __data__(self, value: bytes):
+        self._stream_data = value
+        self.__dict__.pop("_last_nul_offset", None)
+
+    def __getstate__(self):
+        state = self.__dict__.copy()
+        state["_stream_data"] = self.__data__
+        return state
 
     def parse(self, streams: List, lazy_load: bool = False):
         """
@@ -180,10 +198,63 @@ class HeapItem(abc.ABC):
         return False
 
 
+class HeapLookupBudget(object):
+    """Number of heap bytes that row parsing may still read."""
+
+    def __init__(self, limit: int):
+        self.remaining: int = limit
+        self.exhausted: bool = False
+
+    def spend(self, n: int) -> bool:
+        if self.remaining < 0:
+            if not self.exhausted:
+                self.exhausted = True
+                logger.warning("heap lookups while parsing rows exceed the budget; further references are not resolved")
+            return False
+        self.remaining -= n
+        return True
+
+
+def _clone_heap_item(item):
+    new = item.__class__.__new__(item.__class__)
+    new.__dict__.update(item.__dict__)
+    return new
+
+
 class ClrHeap(ClrStream):
+    _row_items: Optional[Dict[int, Any]] = None
+    _row_budget: Optional[HeapLookupBudget] = None
+
     @abc.abstractmethod
     def get(self, index: int):
         raise NotImplementedError()
+
+    def _lookup_cost(self, index: int, item) -> int:
+        if item is None:
+            return 1
+        return item.raw_size
+
+    def begin_row_lookups(self, budget: HeapLookupBudget):
+        self._row_items = {}
+        self._row_budget = budget
+
+    def end_row_lookups(self):
+        self._row_items = None
+        self._row_budget = None
+
+    def get_for_row(self, index: int):
+        """get(index) for a reference from a table row."""
+        if self._row_items is None or self._row_budget is None or not isinstance(index, int):
+            return self.get(index)
+        if index in self._row_items:
+            item = self._row_items[index]
+            return None if item is None else _clone_heap_item(item)
+        if not self._row_budget.spend(0):
+            return None
+        item = self.get(index)
+        self._row_budget.spend(self._lookup_cost(index, item))
+        self._row_items[index] = item
+        return item
 
 
 class RowStruct(Structure):
@@ -259,6 +330,9 @@ class MDTableRow(abc.ABC):
     _struct_flags: Dict[str, Tuple[str, Type[enums.ClrFlags]]]       # also ClrFlags subclass
     _struct_enums: Dict[str, Tuple[str, Type[enum.IntEnum]]]         # also enum.IntEnum subclassA
     _struct_lists: Dict[str, Tuple[str, str]]                        # also Metadata table name
+
+    _prev_row: Optional["MDTableRow"]
+    _list_budget: Optional[List[int]]
 
     def __init__(
         self,
@@ -408,7 +482,7 @@ class MDTableRow(abc.ABC):
 
                 i = getattr(self.struct, struct_name, None)
                 try:
-                    s = self._strings.get(i)
+                    s = self._strings.get_for_row(i)
                     setattr(self, attr_name, s)
                 except UnicodeDecodeError:
                     s = self._strings.get(i, as_bytes=True)
@@ -443,7 +517,7 @@ class MDTableRow(abc.ABC):
                     logger.warning("failed to fetch blob: no blob table")
                     continue
                 try:
-                    b = self._blobs.get(getattr(self.struct, struct_name, None))
+                    b = self._blobs.get_for_row(getattr(self.struct, struct_name, None))
                     setattr(self, attr_name, b)
                 except (IndexError, TypeError):
                     logger.warning("failed to fetch blob: unable to parse data")
@@ -516,6 +590,11 @@ class MDTableRow(abc.ABC):
                         logger.warning("failed to fetch index reference: unable to parse data")
 
     def _parse_struct_lists(self, tables, next_row):
+        prev_row = self.__dict__.pop("_prev_row", None)
+        budget = self.__dict__.pop("_list_budget", None)
+        keep_in_order = budget is not None and budget[0] <= 0
+        self._list_starts: Dict[str, int] = {}
+        self._list_clamped = False
         # if lists
         if hasattr(self.__class__, "_struct_lists") and tables:
             for struct_name, (attr_name, table_name) in self.__class__._struct_lists.items():
@@ -537,7 +616,13 @@ class MDTableRow(abc.ABC):
 
                 run_start_index = getattr(self.struct, struct_name, None)
                 if run_start_index is not None:
-                    max_row = table.num_rows
+                    # once over budget, keep runs in table order so they cannot overlap
+                    prev_start = getattr(prev_row, "_list_starts", {}).get(struct_name) if prev_row is not None else None
+                    if keep_in_order and prev_start is not None and run_start_index < prev_start:
+                        run_start_index = prev_start
+                        self._list_clamped = True
+                    self._list_starts[struct_name] = run_start_index
+                    max_row = min(table.num_rows, len(table.rows))
                     if next_row is not None:
                         # then we read from the target table,
                         # from the row referenced by this row,
@@ -546,6 +631,8 @@ class MDTableRow(abc.ABC):
                         next_row_reference = getattr(next_row.struct, struct_name, None)
                         run_end_index = max_row
                         if next_row_reference is not None:
+                            if keep_in_order:
+                                next_row_reference = max(next_row_reference, run_start_index)
                             # row end index is inclusive so row end index must equal next row index minus 1, if less than max row
                             run_end_index = min(next_row_reference - 1, max_row)
 
@@ -562,6 +649,8 @@ class MDTableRow(abc.ABC):
                         # row indexes are inclusive, so our range goes to end+1
                         for row_index in range(run_start_index, run_end_index + 1):
                             run.append(MDTableIndex(table, row_index))
+                        if budget is not None:
+                            budget[0] -= len(run)
 
                 setattr(self, attr_name, run)
 
@@ -753,7 +842,8 @@ class ClrMetaDataTable(Generic[RowType]):
         guid_heap: Optional["stream.GuidHeap"],
         blob_heap: Optional["stream.BlobHeap"],
         mdtables: "stream.MetaDataTables",
-        lazy_load=False
+        lazy_load=False,
+        table_rva: Optional[int] = None,
     ):
         """
         Given the tables' row counts, sorted flag, and heap info.
@@ -809,19 +899,23 @@ class ClrMetaDataTable(Generic[RowType]):
         # calculate the row size and table size in bytes
         fake_row = init_row()
         self.row_size = fake_row.row_size
-        table_size = self.row_size * self.num_rows
 
-        # sanity check: if table size is larger than the containing stream
-        if self.rva + table_size > mdtables.rva + mdtables.sizeof():
-            # initialize an empty row list
-            self.rows = []
-            # indicate error
-            logger.warning(f"Metadata table {self.name} with row_size {self.row_size} and num_rows {self.num_rows} does not fit in MD stream size {mdtables.sizeof()}")
-            # do not try to parse rows in this table
-            return
+        # the row count comes from the file, only create rows that fit in the stream
+        if table_rva is None:
+            available = mdtables.sizeof()
+        else:
+            available = mdtables.rva + mdtables.sizeof() - table_rva
+        available = max(0, available)
+        rows_to_parse: int = self.num_rows
+        if self.row_size > 0 and self.row_size * rows_to_parse > available:
+            rows_to_parse = available // self.row_size
+            logger.warning(
+                "Metadata table %s declares %d rows of %d bytes but only %d bytes remain in the stream; "
+                "parsing %d rows", self.name, self.num_rows, self.row_size, available, rows_to_parse
+            )
 
-        if lazy_load and num_rows > 0:
-            self.rows = _LazyList(self._lazy_parse_rows, num_rows)
+        if lazy_load and rows_to_parse > 0:
+            self.rows = _LazyList(self._lazy_parse_rows, rows_to_parse)
             try:
                 # `_get_row_size` uses the size of the first row.
                 self.rows[0] = init_row()
@@ -831,7 +925,7 @@ class ClrMetaDataTable(Generic[RowType]):
                 self.rows = []
         else:
             self.rows = []
-            for e in range(num_rows):
+            for e in range(rows_to_parse):
                 try:
                     self.rows.append(init_row())
                 except errors.dnFormatError:
@@ -953,7 +1047,7 @@ class ClrMetaDataTable(Generic[RowType]):
             )
             offset += self.row_size
 
-    def parse(self, tables: List["ClrMetaDataTable"]):
+    def parse(self, tables: List["ClrMetaDataTable"], list_budget: Optional[List[int]] = None):
         """
         Fully parse the table, resolving references to heaps, indexes into other
         tables, and coded indexes into other tables.
@@ -962,19 +1056,34 @@ class ClrMetaDataTable(Generic[RowType]):
         called on each.
         """
 
+        rows = list(self.rows)
+        # find each next row in one pass
+        next_rows: List[Optional[RowType]] = [None] * len(rows)
+        following: Optional[RowType] = None
+        for i in range(len(rows) - 1, -1, -1):
+            next_rows[i] = following
+            if rows[i] is not None:
+                following = rows[i]
+
+        prev_row: Optional[RowType] = None
+        clamped = 0
         # for each row in table
-        for i, row in enumerate(self.rows):
+        for i, row in enumerate(rows):
             if row is None or getattr(row, "_data", b"") == b"":
                 continue
 
-            next_row = None
-            for candidate in self.rows[i + 1:]:
-                if candidate is not None:
-                    next_row = candidate
-                    break
-
-            # fully parse the row
-            row.parse(tables, next_row=next_row)
+            row._prev_row = prev_row
+            row._list_budget = list_budget
+            row.parse(tables, next_row=next_rows[i])
+            if getattr(row, "_list_clamped", False):
+                clamped += 1
+            prev_row = row
+        if clamped:
+            logger.warning(
+                "Metadata table %s: list entries exceed the budget and %d rows have a list start below the "
+                "previous row's; their lists were shortened",
+                self.name, clamped
+            )
         self._loaded = LoadState.Loaded
 
     def __getitem__(self, index: int) -> Optional[RowType]:
